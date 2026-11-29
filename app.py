@@ -1,9 +1,32 @@
-"""Streamlit entry point for PathSim (Onboarding & Career Suggestions)."""
+"""PathSim — main Streamlit entry point.
+
+Navigation sections (architecture rule):
+  Home / Dashboard  → overview and status
+  My Profile        → onboarding form + career suggestions (Phase 2)
+  Career Simulation → work tasks + reflection questions (Phase 3)
+  Skill Assessment  → (future)
+  My Roadmap        → (future)
+  My Progress       → (future)
+
+session_state keys used across sections:
+  student_profile          dict | None
+  selected_career          str  | None
+  career_suggestions_result dict | None
+  onboarding_completed     bool
+  simulation_result        dict | None   ← new in Phase 3
+  simulation_answers       dict          ← new in Phase 3
+  sim_active_task_index    int           ← new in Phase 3
+"""
 
 import streamlit as st
 
 from ai_helper import is_api_key_configured
 from career_suggestions import suggest_careers_for_profile
+from simulation import generate_simulation_tasks
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
 
 COMMON_CAREER_GOALS = [
     "Data Analyst",
@@ -33,103 +56,232 @@ TIMELINE_OPTIONS = [
     "Flexible",
 ]
 
+NAV_SECTIONS = [
+    "🏠  Home / Dashboard",
+    "👤  My Profile",
+    "💼  Career Simulation",
+    "📊  Skill Assessment",
+    "🗺️  My Roadmap",
+    "📈  My Progress",
+]
+
+# ---------------------------------------------------------------------------
+# Session state initialisation
+# ---------------------------------------------------------------------------
+
 
 def _init_session_state() -> None:
-    """Initialize required Streamlit session_state keys."""
     defaults = {
         "student_profile": None,
         "selected_career": None,
         "career_suggestions_result": None,
         "onboarding_completed": False,
+        "simulation_result": None,
+        "simulation_answers": {},       # task_id → answer text
+        "sim_active_task_index": 0,
+        "simulation_submitted": False,
+        "nav_section": NAV_SECTIONS[0],
     }
     for key, value in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = value
 
 
-def _reset_onboarding() -> None:
-    """Clear stored onboarding profile and career selection."""
-    st.session_state["student_profile"] = None
-    st.session_state["selected_career"] = None
-    st.session_state["career_suggestions_result"] = None
-    st.session_state["onboarding_completed"] = False
+def _go_to(section: str) -> None:
+    """Navigate to a named sidebar section and trigger a rerun."""
+    st.session_state["nav_section"] = section
+    st.rerun()
 
 
-def _render_sidebar_status() -> None:
-    """Show AI configuration status and quick reset controls in the sidebar."""
+# ---------------------------------------------------------------------------
+# Sidebar navigation
+# ---------------------------------------------------------------------------
+
+
+def _render_sidebar() -> str:
+    """Render the sidebar nav and return the currently selected section name."""
     with st.sidebar:
-        st.header("PathSim Status")
-        if is_api_key_configured():
-            st.success("Gemini API key configured")
-        else:
-            st.warning("Demo fallback mode (no GEMINI_API_KEY in .env)")
-
-        st.caption(
-            "Flow: Profile → Career suggestions → Career tasks → Student answers → "
-            "Assessment → Skill gaps → Roadmap → Progress → Reassessment → Re-plan"
+        st.image(
+            "https://em-content.zobj.net/source/twitter/376/compass_1f9ed.png",
+            width=48,
         )
+        st.title("PathSim")
+        st.caption("AI-Powered Career Platform")
+        st.divider()
 
-        if st.session_state.get("selected_career"):
-            st.info(f"Selected career: {st.session_state['selected_career']}")
+        current = st.session_state.get("nav_section", NAV_SECTIONS[0])
+        idx = NAV_SECTIONS.index(current) if current in NAV_SECTIONS else 0
+        selected = st.radio(
+            "Navigate",
+            options=NAV_SECTIONS,
+            index=idx,
+            label_visibility="collapsed",
+        )
+        st.session_state["nav_section"] = selected
 
-        if st.session_state.get("student_profile") is not None:
-            if st.button("Start Over / Reset Profile"):
-                _reset_onboarding()
+        st.divider()
+
+        # Status chips
+        if is_api_key_configured():
+            st.success("Gemini API ready", icon="✅")
+        else:
+            st.warning("Demo fallback mode", icon="⚠️")
+
+        profile = st.session_state.get("student_profile")
+        if profile and st.session_state.get("selected_career"):
+            st.info(f"Career: {st.session_state['selected_career']}", icon="🎯")
+
+        sim = st.session_state.get("simulation_result")
+        if sim:
+            task_count = len((sim.get("data") or {}).get("tasks") or [])
+            submitted = st.session_state.get("simulation_submitted", False)
+            label = f"Simulation: {task_count} tasks {'✓ submitted' if submitted else '(in progress)'}"
+            st.info(label, icon="💼")
+
+        st.divider()
+        if profile:
+            if st.button("🔄  Reset Profile", use_container_width=True):
+                _full_reset()
                 st.rerun()
+
+    return selected
+
+
+def _full_reset() -> None:
+    """Clear all session state (profile, career, simulation)."""
+    for key in [
+        "student_profile", "selected_career", "career_suggestions_result",
+        "onboarding_completed", "simulation_result", "simulation_answers",
+        "sim_active_task_index", "simulation_submitted",
+    ]:
+        st.session_state[key] = None if key not in (
+            "simulation_answers",
+        ) else {}
+    st.session_state["onboarding_completed"] = False
+    st.session_state["simulation_submitted"] = False
+    st.session_state["sim_active_task_index"] = 0
+
+
+# ---------------------------------------------------------------------------
+# Section: Home / Dashboard
+# ---------------------------------------------------------------------------
+
+
+def _render_home() -> None:
+    st.title("Welcome to PathSim 🧭")
+    st.subheader("AI-Powered Career Simulation & Adaptive Learning Roadmap")
+    st.write(
+        "PathSim guides you from an open-ended career question to a personalised, "
+        "structured learning plan — step by step."
+    )
+    st.divider()
+
+    st.markdown("### Your Learning Flow")
+    st.info(
+        "**Profile** → Career suggestions → **Career Simulation** → "
+        "Skill Assessment → Learning Roadmap → Progress tracking → Reassessment"
+    )
+
+    st.markdown("### Where Are You Now?")
+
+    col1, col2, col3 = st.columns(3)
+
+    profile_done = st.session_state.get("onboarding_completed") and st.session_state.get("selected_career")
+    sim_done = bool(st.session_state.get("simulation_result"))
+    sim_submitted = st.session_state.get("simulation_submitted", False)
+
+    with col1:
+        if profile_done:
+            st.success(f"✅ Profile complete\n\n**{st.session_state['selected_career']}**")
+        else:
+            st.warning("⬜ Profile not set up")
+        if st.button("Go to My Profile", use_container_width=True):
+            _go_to("👤  My Profile")
+
+    with col2:
+        if sim_submitted:
+            st.success("✅ Simulation submitted")
+        elif sim_done:
+            st.info("🔄 Simulation in progress")
+        else:
+            st.warning("⬜ Simulation not started")
+        career_ready = profile_done
+        if st.button("Go to Simulation", use_container_width=True, disabled=not career_ready):
+            _go_to("💼  Career Simulation")
+        if not career_ready:
+            st.caption("Complete your profile first.")
+
+    with col3:
+        st.warning("⬜ Assessment — coming soon")
+        st.button("Coming Soon", use_container_width=True, disabled=True)
+
+    st.divider()
+    st.markdown("### Sections")
+    st.markdown(
+        "| Section | Status |\n"
+        "|---|---|\n"
+        "| 👤 My Profile | Phase 2 — available |\n"
+        "| 💼 Career Simulation | Phase 3 — available |\n"
+        "| 📊 Skill Assessment | Coming soon |\n"
+        "| 🗺️ My Roadmap | Coming soon |\n"
+        "| 📈 My Progress | Coming soon |"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Section: My Profile  (Phase 2 — unchanged logic)
+# ---------------------------------------------------------------------------
 
 
 def _render_onboarding_form() -> None:
-    """Render the student profile onboarding form."""
-    st.markdown("### Step 1: Student Onboarding Profile")
+    st.markdown("### Step 1 · Build Your Profile")
     st.write(
         "Tell us about your background, skills, and time commitment. "
-        "If you already know your target career, select it directly; otherwise, "
-        "choose **I'm not sure** and PathSim will suggest 2–3 fitting paths."
+        "If you already know your target career, select it directly; "
+        "otherwise choose **I'm not sure** and PathSim will suggest 2–3 fitting paths."
     )
 
-    existing_profile = st.session_state.get("student_profile") or {}
-    default_goal_mode = (
+    existing = st.session_state.get("student_profile") or {}
+    default_mode = (
         "I'm not sure"
-        if existing_profile.get("career_goal_input") == "I'm not sure"
+        if existing.get("career_goal_input") == "I'm not sure"
         else "I already know my career goal"
     )
 
     goal_mode = st.radio(
         "Do you have a target career goal?",
         options=["I already know my career goal", "I'm not sure"],
-        index=0 if default_goal_mode == "I already know my career goal" else 1,
+        index=0 if default_mode == "I already know my career goal" else 1,
         horizontal=True,
     )
 
     with st.form("onboarding_form"):
         education_degree = st.text_input(
             "Education and degree",
-            value=existing_profile.get("education_degree", ""),
+            value=existing.get("education_degree", ""),
             placeholder="e.g., B.Tech Computer Science, B.A. Psychology, High School",
         )
-
-        saved_year = existing_profile.get("current_year", YEAR_OPTIONS[0])
+        saved_year = existing.get("current_year", YEAR_OPTIONS[0])
         year_index = YEAR_OPTIONS.index(saved_year) if saved_year in YEAR_OPTIONS else 0
         current_year = st.selectbox("Current year", options=YEAR_OPTIONS, index=year_index)
 
         interests = st.text_area(
             "Interests",
-            value=existing_profile.get("interests", ""),
-            placeholder="e.g., Data visualization, healthcare apps, user research, coding puzzles",
+            value=existing.get("interests", ""),
+            placeholder="e.g., Data visualisation, healthcare apps, user research",
             height=80,
         )
-
         existing_skills = st.text_area(
             "Existing skills",
-            value=existing_profile.get("existing_skills", ""),
-            placeholder="e.g., Python basics, Excel, Figma, writing, SQL",
+            value=existing.get("existing_skills", ""),
+            placeholder="e.g., Python basics, Excel, Figma, SQL",
             height=80,
         )
 
-        selected_preset_goal = COMMON_CAREER_GOALS[0]
+        selected_preset = COMMON_CAREER_GOALS[0]
         custom_goal = ""
         if goal_mode == "I already know my career goal":
-            saved_goal = existing_profile.get("career_goal_input", "")
+            saved_goal = existing.get("career_goal_input", "")
             if saved_goal in COMMON_CAREER_GOALS[:-1]:
                 goal_index = COMMON_CAREER_GOALS.index(saved_goal)
             elif saved_goal and saved_goal != "I'm not sure":
@@ -137,11 +289,8 @@ def _render_onboarding_form() -> None:
                 custom_goal = saved_goal
             else:
                 goal_index = 0
-
-            selected_preset_goal = st.selectbox(
-                "Select your career goal",
-                options=COMMON_CAREER_GOALS,
-                index=goal_index,
+            selected_preset = st.selectbox(
+                "Select your career goal", options=COMMON_CAREER_GOALS, index=goal_index
             )
             custom_goal = st.text_input(
                 "Custom career goal (required if you chose 'Other')",
@@ -149,64 +298,58 @@ def _render_onboarding_form() -> None:
                 placeholder="e.g., Bioinformatics Specialist",
             )
         else:
-            st.info("Career goal set to **I'm not sure**. Click Continue to get 2–3 tailored career suggestions.")
+            st.info(
+                "Career goal set to **I'm not sure**. "
+                "Click Continue to get 2–3 tailored career suggestions."
+            )
 
         weekly_hours = st.slider(
-            "Weekly available hours",
-            min_value=1,
-            max_value=40,
-            value=int(existing_profile.get("weekly_hours", 8)),
+            "Weekly available hours", min_value=1, max_value=40,
+            value=int(existing.get("weekly_hours", 8)),
         )
+        saved_timeline = existing.get("target_timeline", TIMELINE_OPTIONS[1])
+        tl_index = TIMELINE_OPTIONS.index(saved_timeline) if saved_timeline in TIMELINE_OPTIONS else 1
+        target_timeline = st.selectbox("Target timeline", options=TIMELINE_OPTIONS, index=tl_index)
 
-        saved_timeline = existing_profile.get("target_timeline", TIMELINE_OPTIONS[1])
-        timeline_index = (
-            TIMELINE_OPTIONS.index(saved_timeline)
-            if saved_timeline in TIMELINE_OPTIONS
-            else 1
-        )
-        target_timeline = st.selectbox(
-            "Target timeline",
-            options=TIMELINE_OPTIONS,
-            index=timeline_index,
-        )
-
-        submitted = st.form_submit_button("Continue", type="primary")
+        submitted = st.form_submit_button("Continue →", type="primary")
 
     if not submitted:
         return
 
     if not education_degree.strip() or not interests.strip() or not existing_skills.strip():
-        st.error("Please fill in your education/degree, interests, and existing skills before continuing.")
+        st.error("Please fill in education/degree, interests, and existing skills.")
         return
 
     if goal_mode == "I already know my career goal":
-        chosen_goal = (
+        chosen = (
             custom_goal.strip()
-            if selected_preset_goal == "Other (type my own)"
-            else selected_preset_goal
+            if selected_preset == "Other (type my own)"
+            else selected_preset
         )
-        if not chosen_goal:
-            st.error("Please enter your custom career goal or switch to 'I'm not sure'.")
+        if not chosen:
+            st.error("Please enter a custom career goal or switch to 'I'm not sure'.")
             return
-
         profile = {
             "education_degree": education_degree.strip(),
             "current_year": current_year,
             "interests": interests.strip(),
             "existing_skills": existing_skills.strip(),
-            "career_goal_input": chosen_goal,
+            "career_goal_input": chosen,
             "weekly_hours": int(weekly_hours),
             "target_timeline": target_timeline,
-            "selected_career": chosen_goal,
-            "selected_career_details": {
-                "career_name": chosen_goal,
-                "selection_type": "direct",
-            },
+            "selected_career": chosen,
+            "selected_career_details": {"career_name": chosen, "selection_type": "direct"},
         }
-        st.session_state["student_profile"] = profile
-        st.session_state["selected_career"] = chosen_goal
-        st.session_state["career_suggestions_result"] = None
-        st.session_state["onboarding_completed"] = True
+        st.session_state.update({
+            "student_profile": profile,
+            "selected_career": chosen,
+            "career_suggestions_result": None,
+            "onboarding_completed": True,
+            "simulation_result": None,
+            "simulation_answers": {},
+            "sim_active_task_index": 0,
+            "simulation_submitted": False,
+        })
         st.rerun()
     else:
         profile = {
@@ -220,121 +363,388 @@ def _render_onboarding_form() -> None:
             "selected_career": None,
             "selected_career_details": None,
         }
-        st.session_state["student_profile"] = profile
-        st.session_state["selected_career"] = None
-        st.session_state["onboarding_completed"] = False
-
-        with st.spinner("Generating 2–3 tailored career suggestions..."):
+        st.session_state.update({
+            "student_profile": profile,
+            "selected_career": None,
+            "onboarding_completed": False,
+        })
+        with st.spinner("Generating tailored career suggestions…"):
             st.session_state["career_suggestions_result"] = suggest_careers_for_profile(profile)
         st.rerun()
 
 
 def _render_career_suggestions() -> None:
-    """Display 2-3 career suggestions for unsure students and let them select one."""
     result = st.session_state["career_suggestions_result"]
     careers = result.get("data", {}).get("careers", [])
 
-    st.markdown("### Step 2: Suggested Career Paths")
+    st.markdown("### Step 2 · Suggested Career Paths")
     if result.get("ok"):
-        st.success(f"Source: {result.get('label', 'AI-generated (Gemini)')}")
+        st.success(result.get("label", "AI-generated (Gemini)"), icon="✅")
     else:
-        st.warning(
-            "Demo Data Notice: Showing sample fallback suggestions (not live AI output)."
-        )
+        st.warning("Demo Data — not live AI output.", icon="⚠️")
         if result.get("error"):
             st.caption(result["error"])
 
-    for index, career in enumerate(careers, start=1):
+    for i, career in enumerate(careers, 1):
         with st.container(border=True):
-            st.markdown(f"#### {index}. {career['career_name']}")
-            st.markdown(f"**Why it may suit your profile:** {career['why_it_suits']}")
+            st.markdown(f"#### {i}. {career['career_name']}")
+            st.markdown(f"**Why it may suit you:** {career['why_it_suits']}")
             st.markdown(f"**Typical entry-level work:** {career['typical_entry_level_work']}")
             st.markdown(f"**Example task:** {career['example_task']}")
 
-    career_names = [career["career_name"] for career in careers]
-    chosen_name = st.radio("Select one career path to continue:", options=career_names)
+    names = [c["career_name"] for c in careers]
+    chosen_name = st.radio("Select one career path to continue:", options=names)
 
     col1, col2 = st.columns([1, 3])
     with col1:
-        continue_clicked = st.button("Continue", type="primary")
+        go = st.button("Continue →", type="primary")
     with col2:
-        edit_clicked = st.button("Back to Edit Profile")
+        back = st.button("← Edit Profile")
 
-    if edit_clicked:
+    if back:
         st.session_state["career_suggestions_result"] = None
         st.rerun()
 
-    if continue_clicked:
+    if go:
         chosen_details = next(
-            (career for career in careers if career["career_name"] == chosen_name),
+            (c for c in careers if c["career_name"] == chosen_name),
             {"career_name": chosen_name},
         )
         profile = dict(st.session_state["student_profile"] or {})
         profile["selected_career"] = chosen_name
         profile["selected_career_details"] = chosen_details
-
-        st.session_state["student_profile"] = profile
-        st.session_state["selected_career"] = chosen_name
-        st.session_state["onboarding_completed"] = True
+        st.session_state.update({
+            "student_profile": profile,
+            "selected_career": chosen_name,
+            "onboarding_completed": True,
+            "simulation_result": None,
+            "simulation_answers": {},
+            "sim_active_task_index": 0,
+            "simulation_submitted": False,
+        })
         st.rerun()
 
 
 def _render_profile_confirmation() -> None:
-    """Confirm the saved profile and selected career stored in st.session_state."""
     profile = st.session_state.get("student_profile") or {}
-    selected_career = st.session_state.get("selected_career")
+    career = st.session_state.get("selected_career")
 
-    st.success(f"Onboarding complete! Selected career path: **{selected_career}**")
-    st.markdown("### Saved Student Profile & Career Selection")
-
+    st.success(f"Profile complete! Selected career: **{career}**", icon="✅")
+    st.markdown("### Your Saved Profile")
     with st.container(border=True):
-        st.markdown(f"**Selected Career:** {selected_career}")
-        st.markdown(f"**Education & Degree:** {profile.get('education_degree', '')}")
-        st.markdown(f"**Current Year:** {profile.get('current_year', '')}")
+        st.markdown(f"**Career:** {career}")
+        st.markdown(f"**Education:** {profile.get('education_degree', '')}")
+        st.markdown(f"**Year:** {profile.get('current_year', '')}")
         st.markdown(f"**Interests:** {profile.get('interests', '')}")
-        st.markdown(f"**Existing Skills:** {profile.get('existing_skills', '')}")
-        st.markdown(f"**Weekly Available Hours:** {profile.get('weekly_hours', 0)} hrs/week")
-        st.markdown(f"**Target Timeline:** {profile.get('target_timeline', '')}")
+        st.markdown(f"**Skills:** {profile.get('existing_skills', '')}")
+        st.markdown(f"**Weekly hours:** {profile.get('weekly_hours', 0)}")
+        st.markdown(f"**Timeline:** {profile.get('target_timeline', '')}")
 
     details = profile.get("selected_career_details") or {}
     if details.get("example_task"):
         with st.container(border=True):
-            st.markdown("#### Selected Career Snapshot")
+            st.markdown("#### Career Snapshot")
             st.markdown(f"**Why it suits you:** {details.get('why_it_suits', '')}")
-            st.markdown(f"**Typical entry-level work:** {details.get('typical_entry_level_work', '')}")
+            st.markdown(f"**Typical work:** {details.get('typical_entry_level_work', '')}")
             st.markdown(f"**Example task:** {details.get('example_task', '')}")
 
-    st.info(
-        "Your profile and selected career are saved in `st.session_state`. "
-        "Career simulation tasks, diagnostic assessments, and adaptive roadmaps "
-        "will be added in upcoming phases."
-    )
+    col1, col2 = st.columns(2)
+    with col1:
+        if st.button("Edit Profile", use_container_width=True):
+            st.session_state["onboarding_completed"] = False
+            st.rerun()
+    with col2:
+        if st.button("▶  Start Career Simulation", type="primary", use_container_width=True):
+            _go_to("💼  Career Simulation")
 
-    if st.button("Edit Profile or Change Career"):
-        st.session_state["onboarding_completed"] = False
-        st.rerun()
 
-
-def main() -> None:
-    """Run the PathSim Streamlit application."""
-    st.set_page_config(
-        page_title="PathSim — Career Simulation & Learning Roadmap",
-        page_icon="🧭",
-        layout="centered",
-    )
-    _init_session_state()
-    _render_sidebar_status()
-
-    st.title("PathSim")
-    st.subheader("AI-Powered Career Simulation & Adaptive Learning Roadmap")
-    st.divider()
-
-    if st.session_state["onboarding_completed"] and st.session_state["selected_career"]:
+def _render_profile_section() -> None:
+    if st.session_state.get("onboarding_completed") and st.session_state.get("selected_career"):
         _render_profile_confirmation()
-    elif st.session_state["career_suggestions_result"] is not None:
+    elif st.session_state.get("career_suggestions_result") is not None:
         _render_career_suggestions()
     else:
         _render_onboarding_form()
+
+
+# ---------------------------------------------------------------------------
+# Section: Career Simulation  (Phase 3 — new)
+# ---------------------------------------------------------------------------
+
+
+def _render_simulation_section() -> None:
+    st.markdown("## 💼 Career Simulation")
+
+    profile = st.session_state.get("student_profile")
+    career = st.session_state.get("selected_career")
+
+    # Guard: profile must exist
+    if not profile or not career:
+        st.warning("Please complete your profile and select a career before starting the simulation.")
+        if st.button("Go to My Profile →"):
+            _go_to("👤  My Profile")
+        return
+
+    sim_result = st.session_state.get("simulation_result")
+    submitted = st.session_state.get("simulation_submitted", False)
+
+    # ── Generate tasks ───────────────────────────────────────────────────
+    if sim_result is None:
+        st.write(
+            f"You will complete **2 realistic entry-level tasks** for a **{career}** role, "
+            "then answer **3 short reflection questions**. Take your time — there is no timer."
+        )
+        if st.button("▶  Generate My Tasks", type="primary"):
+            with st.spinner(f"Generating tasks for {career}…"):
+                result = generate_simulation_tasks(career, profile)
+            st.session_state["simulation_result"] = result
+            st.session_state["simulation_answers"] = {}
+            st.session_state["sim_active_task_index"] = 0
+            st.session_state["simulation_submitted"] = False
+            st.rerun()
+        return
+
+    # ── Data ─────────────────────────────────────────────────────────────
+    sim_data = sim_result.get("data") or {}
+    tasks = sim_data.get("tasks") or []
+    questions = sim_data.get("reflection_questions") or []
+    answers: dict = st.session_state.get("simulation_answers") or {}
+    active_idx: int = st.session_state.get("sim_active_task_index", 0)
+
+    # Source badge
+    if sim_result.get("ok"):
+        st.success(f"Source: {sim_result.get('label', 'AI-generated')}", icon="✅")
+    else:
+        st.warning("Demo Data — not live AI output.", icon="⚠️")
+        if sim_result.get("error"):
+            st.caption(sim_result["error"])
+
+    if submitted:
+        _render_simulation_review(tasks, questions, answers, career)
+        return
+
+    # ── Tab navigation ────────────────────────────────────────────────────
+    # Build tab labels: one per task + one for questions
+    task_labels = [f"Task {i+1}" for i in range(len(tasks))]
+    all_labels = task_labels + ["Reflection Q&A"]
+
+    # Clamp active index to valid range
+    active_idx = min(active_idx, len(all_labels) - 1)
+    st.session_state["sim_active_task_index"] = active_idx
+
+    tabs = st.tabs(all_labels)
+
+    # ── Task tabs ─────────────────────────────────────────────────────────
+    for t_idx, (task, tab) in enumerate(zip(tasks, tabs)):
+        with tab:
+            task_id = task.get("task_id", f"T{t_idx+1}")
+            _render_task_tab(task, task_id, t_idx, answers, len(tasks))
+
+    # ── Reflection questions tab ──────────────────────────────────────────
+    with tabs[-1]:
+        _render_reflection_tab(questions, tasks, answers)
+
+
+def _render_task_tab(
+    task: dict,
+    task_id: str,
+    t_idx: int,
+    answers: dict,
+    total_tasks: int,
+) -> None:
+    """Render a single task with scenario, instructions, and answer box."""
+    difficulty_colour = {
+        "Beginner": "🟢",
+        "Beginner-Intermediate": "🟡",
+        "Beginner–Intermediate": "🟡",
+        "Intermediate": "🟠",
+    }.get(task.get("difficulty", ""), "🔵")
+
+    st.markdown(
+        f"### {task.get('title', f'Task {t_idx+1}')}  "
+        f"{difficulty_colour} {task.get('difficulty', '')}"
+    )
+
+    with st.expander("📋 Scenario", expanded=True):
+        st.write(task.get("scenario", ""))
+
+    with st.expander("📌 Instructions", expanded=True):
+        st.markdown(task.get("instructions", ""))
+
+    with st.expander("🎯 Skills tested"):
+        for skill in task.get("skills_tested") or []:
+            st.markdown(f"- {skill}")
+
+    with st.expander("✅ Evaluation criteria"):
+        for criterion in task.get("evaluation_criteria") or []:
+            st.markdown(f"- {criterion}")
+
+    with st.expander("💡 Expected output (read after answering)"):
+        st.info(task.get("expected_output", ""))
+
+    st.markdown("#### Your Answer")
+    answer_key = f"answer_{task_id}"
+    current_answer = answers.get(task_id, "")
+    new_answer = st.text_area(
+        label=f"Your answer for {task.get('title', task_id)}",
+        value=current_answer,
+        height=200,
+        placeholder="Write your answer here. Be as detailed as you can.",
+        key=answer_key,
+        label_visibility="collapsed",
+    )
+
+    # Save answer immediately whenever it changes
+    if new_answer != current_answer:
+        st.session_state["simulation_answers"][task_id] = new_answer
+
+    answered = bool(new_answer.strip())
+    if answered:
+        st.success("Answer saved ✓", icon="💾")
+    else:
+        st.caption("Your answer will be saved automatically as you type.")
+
+
+def _render_reflection_tab(
+    questions: list[str],
+    tasks: list[dict],
+    answers: dict,
+) -> None:
+    """Render 3 reflection questions and handle final submission."""
+    st.markdown("### Reflection Questions")
+    st.write(
+        "These short questions ask you to think like a professional in this role. "
+        "There are no right or wrong answers — write what you genuinely think."
+    )
+
+    for q_idx, question in enumerate(questions):
+        q_key = f"q_{q_idx}"
+        st.markdown(f"**Q{q_idx+1}.** {question}")
+        current = answers.get(q_key, "")
+        new_val = st.text_area(
+            label=f"Answer to Q{q_idx+1}",
+            value=current,
+            height=120,
+            placeholder="Your answer…",
+            key=f"reflect_{q_idx}",
+            label_visibility="collapsed",
+        )
+        if new_val != current:
+            st.session_state["simulation_answers"][q_key] = new_val
+        st.divider()
+
+    # Check which tasks are answered
+    unanswered_tasks = [
+        f"Task {i+1} ({t.get('title', '')})"
+        for i, t in enumerate(tasks)
+        if not answers.get(t.get("task_id", f"T{i+1}"), "").strip()
+    ]
+
+    if unanswered_tasks:
+        st.warning(
+            "Please answer all tasks before submitting: " + ", ".join(unanswered_tasks)
+        )
+
+    submit_disabled = bool(unanswered_tasks)
+    if st.button(
+        "✅  Submit Simulation", type="primary", disabled=submit_disabled,
+        use_container_width=True,
+    ):
+        st.session_state["simulation_submitted"] = True
+        st.rerun()
+
+
+def _render_simulation_review(
+    tasks: list[dict],
+    questions: list[str],
+    answers: dict,
+    career: str,
+) -> None:
+    """Show submitted answers for review. No scoring yet."""
+    st.success(f"Simulation submitted! Your answers for **{career}** are saved.", icon="✅")
+    st.info(
+        "Skill assessment and scoring will be added in the next phase. "
+        "Your answers are stored in `st.session_state` and will be used for assessment."
+    )
+
+    st.markdown("### Your Task Answers")
+    for i, task in enumerate(tasks):
+        task_id = task.get("task_id", f"T{i+1}")
+        with st.expander(f"Task {i+1}: {task.get('title', task_id)}", expanded=True):
+            st.markdown(f"**Scenario:** {task.get('scenario', '')}")
+            st.markdown("**Your answer:**")
+            answer = answers.get(task_id, "")
+            if answer.strip():
+                st.write(answer)
+            else:
+                st.caption("No answer recorded.")
+            st.markdown("**Expected output (reference):**")
+            st.info(task.get("expected_output", ""))
+
+    st.markdown("### Your Reflection Answers")
+    for q_idx, question in enumerate(questions):
+        st.markdown(f"**Q{q_idx+1}.** {question}")
+        answer = answers.get(f"q_{q_idx}", "")
+        if answer.strip():
+            st.write(answer)
+        else:
+            st.caption("No answer recorded.")
+        st.divider()
+
+    col1, col2 = st.columns(2)
+    with col1:
+        if st.button("← Revise Answers", use_container_width=True):
+            st.session_state["simulation_submitted"] = False
+            st.rerun()
+    with col2:
+        st.button(
+            "▶  Go to Skill Assessment (coming soon)",
+            use_container_width=True,
+            disabled=True,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Coming-soon placeholder
+# ---------------------------------------------------------------------------
+
+
+def _render_coming_soon(section_name: str) -> None:
+    st.markdown(f"## {section_name}")
+    st.info(
+        f"**{section_name}** will be implemented in an upcoming phase. "
+        "Complete your profile and career simulation first to unlock this section.",
+        icon="🔜",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+
+def main() -> None:
+    st.set_page_config(
+        page_title="PathSim — Career Simulation & Learning Roadmap",
+        page_icon="🧭",
+        layout="wide",
+    )
+    _init_session_state()
+    section = _render_sidebar()
+
+    if section == "🏠  Home / Dashboard":
+        _render_home()
+    elif section == "👤  My Profile":
+        st.markdown("## 👤 My Profile")
+        _render_profile_section()
+    elif section == "💼  Career Simulation":
+        _render_simulation_section()
+    elif section == "📊  Skill Assessment":
+        _render_coming_soon("📊 Skill Assessment")
+    elif section == "🗺️  My Roadmap":
+        _render_coming_soon("🗺️ My Roadmap")
+    elif section == "📈  My Progress":
+        _render_coming_soon("📈 My Progress")
 
 
 if __name__ == "__main__":
