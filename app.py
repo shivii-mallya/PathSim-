@@ -4,7 +4,7 @@ Navigation sections (architecture rule):
   Home / Dashboard  → overview and status
   My Profile        → onboarding form + career suggestions (Phase 2)
   Career Simulation → work tasks + reflection questions (Phase 3)
-  Skill Assessment  → (future)
+  Skill Assessment  → evidence-based scoring + skill-gap chart (Phase 4)
   My Roadmap        → (future)
   My Progress       → (future)
 
@@ -13,16 +13,21 @@ session_state keys used across sections:
   selected_career          str  | None
   career_suggestions_result dict | None
   onboarding_completed     bool
-  simulation_result        dict | None   ← new in Phase 3
-  simulation_answers       dict          ← new in Phase 3
-  sim_active_task_index    int           ← new in Phase 3
+  simulation_result        dict | None
+  simulation_answers       dict
+  sim_active_task_index    int
+  simulation_submitted     bool
+  assessment_results       list | None   ← new in Phase 4
+  skill_gap                dict | None   ← new in Phase 4
 """
 
 import streamlit as st
+import plotly.graph_objects as go
 
 from ai_helper import is_api_key_configured
 from career_suggestions import suggest_careers_for_profile
 from simulation import generate_simulation_tasks
+from assessment import assess_all_tasks, compute_skill_gap
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -80,6 +85,8 @@ def _init_session_state() -> None:
         "simulation_answers": {},       # task_id → answer text
         "sim_active_task_index": 0,
         "simulation_submitted": False,
+        "assessment_results": None,     # list of per-task assessment dicts (Phase 4)
+        "skill_gap": None,              # skill-gap analysis dict (Phase 4)
         "nav_section": NAV_SECTIONS[0],
     }
     for key, value in defaults.items():
@@ -138,6 +145,10 @@ def _render_sidebar() -> str:
             label = f"Simulation: {task_count} tasks {'✓ submitted' if submitted else '(in progress)'}"
             st.info(label, icon="💼")
 
+        assessment = st.session_state.get("assessment_results")
+        if assessment:
+            st.info(f"Assessment: {len(assessment)} task(s) scored", icon="📊")
+
         st.divider()
         if profile:
             if st.button("🔄  Reset Profile", use_container_width=True):
@@ -153,6 +164,7 @@ def _full_reset() -> None:
         "student_profile", "selected_career", "career_suggestions_result",
         "onboarding_completed", "simulation_result", "simulation_answers",
         "sim_active_task_index", "simulation_submitted",
+        "assessment_results", "skill_gap",
     ]:
         st.session_state[key] = None if key not in (
             "simulation_answers",
@@ -160,6 +172,8 @@ def _full_reset() -> None:
     st.session_state["onboarding_completed"] = False
     st.session_state["simulation_submitted"] = False
     st.session_state["sim_active_task_index"] = 0
+    st.session_state["assessment_results"] = None
+    st.session_state["skill_gap"] = None
 
 
 # ---------------------------------------------------------------------------
@@ -212,8 +226,17 @@ def _render_home() -> None:
             st.caption("Complete your profile first.")
 
     with col3:
-        st.warning("⬜ Assessment — coming soon")
-        st.button("Coming Soon", use_container_width=True, disabled=True)
+        assessment_done = bool(st.session_state.get("assessment_results"))
+        if assessment_done:
+            st.success("✅ Assessment complete")
+        elif sim_submitted:
+            st.info("🔄 Ready for assessment")
+        else:
+            st.warning("⬜ Assessment not started")
+        if st.button("Go to Assessment", use_container_width=True, disabled=not sim_submitted):
+            _go_to("📊  Skill Assessment")
+        if not sim_submitted:
+            st.caption("Submit your simulation first.")
 
     st.divider()
     st.markdown("### Sections")
@@ -349,6 +372,8 @@ def _render_onboarding_form() -> None:
             "simulation_answers": {},
             "sim_active_task_index": 0,
             "simulation_submitted": False,
+            "assessment_results": None,
+            "skill_gap": None,
         })
         st.rerun()
     else:
@@ -367,6 +392,8 @@ def _render_onboarding_form() -> None:
             "student_profile": profile,
             "selected_career": None,
             "onboarding_completed": False,
+            "assessment_results": None,
+            "skill_gap": None,
         })
         with st.spinner("Generating tailored career suggestions…"):
             st.session_state["career_suggestions_result"] = suggest_careers_for_profile(profile)
@@ -421,6 +448,8 @@ def _render_career_suggestions() -> None:
             "simulation_answers": {},
             "sim_active_task_index": 0,
             "simulation_submitted": False,
+            "assessment_results": None,
+            "skill_gap": None,
         })
         st.rerun()
 
@@ -697,8 +726,246 @@ def _render_simulation_review(
             st.session_state["simulation_submitted"] = False
             st.rerun()
     with col2:
+        if st.button(
+            "▶  Go to Skill Assessment",
+            type="primary",
+            use_container_width=True,
+        ):
+            _go_to("📊  Skill Assessment")
+
+
+# ---------------------------------------------------------------------------
+# Section: Skill Assessment  (Phase 4 — new)
+# ---------------------------------------------------------------------------
+
+
+def _score_badge(score: int) -> str:
+    """Return an emoji label for a score band."""
+    if score >= 70:
+        return "🟢 Strong"
+    if score >= 45:
+        return "🟡 Developing"
+    if score > 0:
+        return "🔴 Needs work"
+    return "⚫ No evidence"
+
+
+def _render_assessment_section() -> None:
+    st.markdown("## 📊 Skill Assessment")
+
+    career = st.session_state.get("selected_career")
+    sim_result = st.session_state.get("simulation_result")
+    answers = st.session_state.get("simulation_answers") or {}
+    submitted = st.session_state.get("simulation_submitted", False)
+
+    # Guard: need a submitted simulation
+    if not career or not sim_result or not submitted:
+        st.warning(
+            "Please complete and submit your Career Simulation before accessing Skill Assessment."
+        )
+        if st.button("Go to Career Simulation →"):
+            _go_to("💼  Career Simulation")
+        return
+
+    tasks = (sim_result.get("data") or {}).get("tasks") or []
+    assessment_results = st.session_state.get("assessment_results")
+
+    # ── Run assessment if not already done ───────────────────────────────
+    if assessment_results is None:
+        st.write(
+            "PathSim will now score your answers against the **predefined rubric** "
+            "for each task. Scores are **diagnostic estimates** to help you identify "
+            "learning priorities — they are not scientifically validated aptitude scores."
+        )
+        if st.button("▶  Run Assessment", type="primary"):
+            with st.spinner("Scoring your answers against the task rubrics…"):
+                results = assess_all_tasks(tasks, answers, career)
+                gap = compute_skill_gap(results, career)
+            st.session_state["assessment_results"] = results
+            st.session_state["skill_gap"] = gap
+            st.rerun()
+        return
+
+    gap_data = st.session_state.get("skill_gap") or {}
+
+    # ── Overall feedback ─────────────────────────────────────────────────
+    st.markdown("### Overall Feedback")
+
+    # Collect all skill scores for a summary average
+    all_scores = [
+        entry["score"]
+        for r in assessment_results
+        for entry in (r.get("data") or {}).get("skill_scores") or []
+    ]
+    avg = round(sum(all_scores) / len(all_scores)) if all_scores else 0
+
+    col_a, col_b = st.columns([1, 3])
+    with col_a:
+        st.metric("Average diagnostic score", f"{avg} / 100")
+        st.caption("Diagnostic estimate only — not a validated aptitude score.")
+    with col_b:
+        last_feedback = ""
+        for r in reversed(assessment_results):
+            fb = (r.get("data") or {}).get("overall_feedback", "")
+            if fb:
+                last_feedback = fb
+                break
+        if last_feedback:
+            with st.container(border=True):
+                st.write(last_feedback)
+
+    # Source badge
+    for r in assessment_results:
+        if not r.get("ok"):
+            st.warning(
+                f"Assessment source: {r.get('label', 'Demo Data')} — not live AI output.",
+                icon="⚠️",
+            )
+            break
+
+    st.divider()
+
+    # ── Per-task skill scores ─────────────────────────────────────────────
+    st.markdown("### Task-by-Task Skill Scores")
+
+    for r in assessment_results:
+        task_title = r.get("task_title", r.get("task_id", "Task"))
+        with st.expander(f"**{task_title}**", expanded=True):
+            data = r.get("data") or {}
+            skill_scores = data.get("skill_scores") or []
+
+            if not skill_scores:
+                st.caption("No skill scores available for this task.")
+                continue
+
+            for entry in skill_scores:
+                score = int(entry.get("score", 0))
+                badge = _score_badge(score)
+                with st.container(border=True):
+                    c1, c2 = st.columns([1, 4])
+                    with c1:
+                        st.metric(
+                            label=entry.get("skill_name", "Skill"),
+                            value=f"{score}/100",
+                            help="Diagnostic estimate. Not a validated aptitude score.",
+                        )
+                        st.caption(badge)
+                    with c2:
+                        evidence = entry.get("evidence", "")
+                        explanation = entry.get("explanation", "")
+                        missing = entry.get("what_was_missing", "")
+                        improvement = entry.get("improvement", "")
+                        if evidence:
+                            st.markdown(f"**Evidence:** {evidence}")
+                        if explanation:
+                            st.markdown(f"**Why this score:** {explanation}")
+                        if missing:
+                            st.markdown(f"**What was missing:** {missing}")
+                        if improvement:
+                            st.info(f"💡 **Improvement tip:** {improvement}", icon="💡")
+
+            # Strengths + priorities for this task
+            strengths = data.get("demonstrated_strengths") or []
+            priorities = data.get("priority_improvements") or []
+            if strengths:
+                st.markdown("**Demonstrated strengths:**")
+                for s in strengths:
+                    st.markdown(f"  ✅ {s}")
+            if priorities:
+                st.markdown("**Priority improvements:**")
+                for p in priorities:
+                    st.markdown(f"  🎯 {p}")
+
+    st.divider()
+
+    # ── Skill-gap analysis ────────────────────────────────────────────────
+    st.markdown("### Skill-Gap Analysis")
+    st.caption(
+        f"Comparing your demonstrated scores with **illustrative entry-level expectations** "
+        f"for a **{career}** role. These are configurable example thresholds — "
+        "not universal industry benchmarks."
+    )
+
+    gaps = gap_data.get("gaps") or []
+    top_gaps = gap_data.get("top_gaps") or []
+    strongest = gap_data.get("strongest_skills") or []
+
+    # ── Chart: demonstrated vs required ──────────────────────────────────
+    if gaps:
+        chart_skills = [g["skill"] for g in gaps]
+        demo_scores = [g["demonstrated"] for g in gaps]
+        req_scores = [g["required"] for g in gaps]
+
+        fig = go.Figure()
+        fig.add_trace(go.Bar(
+            name="Your demonstrated score",
+            x=chart_skills,
+            y=demo_scores,
+            marker_color="#4A90D9",
+        ))
+        fig.add_trace(go.Bar(
+            name="Illustrative role expectation",
+            x=chart_skills,
+            y=req_scores,
+            marker_color="#E8A838",
+            opacity=0.7,
+        ))
+        fig.update_layout(
+            barmode="group",
+            title=f"Demonstrated vs Expected Skills — {career}",
+            xaxis_title="Skill",
+            yaxis_title="Score (0–100)",
+            yaxis_range=[0, 110],
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+            height=420,
+            xaxis_tickangle=-30,
+        )
+        fig.add_annotation(
+            text="Note: Expected levels are illustrative examples, not validated benchmarks.",
+            xref="paper", yref="paper", x=0, y=-0.35,
+            showarrow=False, font=dict(size=11, color="grey"),
+        )
+        st.plotly_chart(fig, use_container_width=True)
+
+    # ── Top gaps ─────────────────────────────────────────────────────────
+    col1, col2 = st.columns(2)
+    with col1:
+        st.markdown("#### 🔴 Top Priority Gaps")
+        if top_gaps:
+            for g in top_gaps:
+                gap_size = g["gap"]
+                st.markdown(
+                    f"**{g['skill']}**  \n"
+                    f"Your score: {g['demonstrated']} · Expected: {g['required']} · "
+                    f"Gap: **{gap_size} points**"
+                )
+                st.progress(min(g["demonstrated"], 100) / 100)
+        else:
+            st.success("No significant skill gaps found — you meet or exceed all illustrated expectations!")
+
+    with col2:
+        st.markdown("#### 🟢 Your Strongest Skills")
+        if strongest:
+            for g in strongest:
+                st.markdown(
+                    f"**{g['skill']}**  \n"
+                    f"Your score: {g['demonstrated']} · Expected: {g['required']}"
+                )
+                st.progress(min(g["demonstrated"], 100) / 100)
+        else:
+            st.caption("No demonstrated skills to highlight yet.")
+
+    st.divider()
+
+    col_r, col_n = st.columns(2)
+    with col_r:
+        if st.button("🔄  Re-run Assessment", use_container_width=True):
+            st.session_state["assessment_results"] = None
+            st.session_state["skill_gap"] = None
+            st.rerun()
+    with col_n:
         st.button(
-            "▶  Go to Skill Assessment (coming soon)",
+            "▶  Go to My Roadmap (coming soon)",
             use_container_width=True,
             disabled=True,
         )
@@ -740,7 +1007,7 @@ def main() -> None:
     elif section == "💼  Career Simulation":
         _render_simulation_section()
     elif section == "📊  Skill Assessment":
-        _render_coming_soon("📊 Skill Assessment")
+        _render_assessment_section()
     elif section == "🗺️  My Roadmap":
         _render_coming_soon("🗺️ My Roadmap")
     elif section == "📈  My Progress":
